@@ -58,6 +58,18 @@ def issued_quantity(allocation):
     return sum((txn.quantity for txn in allocation.transactions.all()), ZERO)
 
 
+def received_quantity(allocation):
+    """Quantity the demanding storage location has received of what was issued against an allocation."""
+    return sum((txn.received_quantity or ZERO for txn in allocation.transactions.all()
+                if txn.receipt_status == InventoryTransaction.RECEIVED), ZERO)
+
+
+def in_transit_quantity(allocation):
+    """Quantity issued against an allocation that the demanding storage location has not received yet."""
+    return sum((txn.quantity for txn in allocation.transactions.all()
+                if txn.receipt_status == InventoryTransaction.IN_TRANSIT), ZERO)
+
+
 def item_key(line):
     return {'item_id': line.item_id, 'sub_cat_id': line.sub_cat_id, 'spec_id': line.spec_id}
 
@@ -133,6 +145,8 @@ class DemandAllocationSerializer(serializers.ModelSerializer):
     owner_name = name_field('owner.owner_name')
     issued_quantity = serializers.SerializerMethodField()
     remaining_quantity = serializers.SerializerMethodField()
+    in_transit_quantity = serializers.SerializerMethodField()
+    received_quantity = serializers.SerializerMethodField()
 
     class Meta:
         model = DemandAllocation
@@ -140,6 +154,12 @@ class DemandAllocationSerializer(serializers.ModelSerializer):
 
     def get_issued_quantity(self, allocation):
         return issued_quantity(allocation)
+
+    def get_in_transit_quantity(self, allocation):
+        return in_transit_quantity(allocation)
+
+    def get_received_quantity(self, allocation):
+        return received_quantity(allocation)
 
     def get_remaining_quantity(self, allocation):
         return allocation.quantity - issued_quantity(allocation)
@@ -165,7 +185,8 @@ class DemandLineSerializer(serializers.ModelSerializer):
     class Meta:
         model = DemandLine
         exclude = ['demand']
-        read_only_fields = ['referred_to', 'referred_owner', 'status', 'decision_remarks', 'decided_by', 'decided_at']
+        read_only_fields = ['referred_to', 'referred_owner', 'for_procurement', 'status', 'decision_remarks',
+                            'decided_by', 'decided_at']
 
     def get_approved_quantity(self, line):
         return sum((allocation.quantity for allocation in line.allocations.all()), ZERO)
@@ -196,13 +217,13 @@ class DemandLineSerializer(serializers.ModelSerializer):
         return attrs
 
 
-DEMAND_STATUSES = ('pending', 'in_process', 'approved', 'partly_issued', 'completed', 'rejected')
+DEMAND_STATUSES = ('pending', 'in_process', 'approved', 'partly_issued', 'in_transit', 'completed', 'rejected')
 
 
-def status_from(line_statuses, approved, issued):
+def status_from(line_statuses, approved, issued, in_transit=ZERO):
     """
-    A demand's status from its lines' statuses and the quantities approved and issued:
-    pending, in_process, approved, partly_issued, completed or rejected.
+    A demand's status from its lines' statuses and the quantities approved, issued and still in transit:
+    pending, in_process, approved, partly_issued, in_transit (all issued, not all received yet), completed or rejected.
     """
     statuses = set(line_statuses)
     if not statuses or statuses == {DemandLine.PENDING}:
@@ -213,7 +234,9 @@ def status_from(line_statuses, approved, issued):
         return 'in_process'
     if issued == 0:
         return 'approved'
-    return 'completed' if issued >= approved else 'partly_issued'
+    if issued < approved:
+        return 'partly_issued'
+    return 'in_transit' if in_transit > 0 else 'completed'
 
 
 def demand_status(lines):
@@ -224,6 +247,7 @@ def demand_status(lines):
         [line.status for line in lines],
         sum((allocation.quantity for allocation in allocations), ZERO),
         sum((issued_quantity(allocation) for allocation in allocations), ZERO),
+        sum((in_transit_quantity(allocation) for allocation in allocations), ZERO),
     )
 
 
@@ -236,6 +260,11 @@ class DemandSerializer(LocationScopedFieldsMixin, serializers.ModelSerializer):
     location_name = name_field('for_storage_location.location.location_name')
     lines = DemandLineSerializer(many=True)
     status = serializers.SerializerMethodField()
+    request_to = serializers.ChoiceField(
+        choices=[(StockOwner.PDMA, 'PDMA'), (StockOwner.NDMA, 'NDMA')], write_only=True, required=False,
+        help_text='On create: 1 PDMA (default; districts and warehouses demand from PDMA, the DG PDMA decides from '
+                  'warehouse stock) or 2 NDMA (the PDMA Admin requests stock for a PDMA warehouse from NDMA, which '
+                  'decides from its stock).')
 
     class Meta:
         model = Demand
@@ -265,27 +294,53 @@ class DemandSerializer(LocationScopedFieldsMixin, serializers.ModelSerializer):
                     raise serializers.ValidationError({'for_storage_location': 'This field is required.'})
                 attrs['for_storage_location'] = StorageLocation.objects.get(pk=own)
             attrs.setdefault('demand_date', timezone.localdate())
-        elif 'lines' in attrs and not attrs['lines']:
-            raise serializers.ValidationError({'lines': 'Add at least one item.'})
+            request = self.context.get('request')
+            errors = request_to_errors(request.user if request is not None else None,
+                                       attrs.get('request_to'), attrs['for_storage_location'])
+            if errors:
+                raise serializers.ValidationError(errors)
+        else:
+            if 'request_to' in attrs:
+                raise serializers.ValidationError({'request_to': 'Set only when raising a demand; the PDMA Admin '
+                                                                 'refers lines to change it.'})
+            if 'lines' in attrs and not attrs['lines']:
+                raise serializers.ValidationError({'lines': 'Add at least one item.'})
         return attrs
 
     def create(self, validated_data):
         lines = validated_data.pop('lines')
+        owner = validated_data.pop('request_to', None) or StockOwner.PDMA
         demand = super().create(validated_data)
         demand.demand_no = f'DMD-{demand.demand_date:%Y}-{demand.pk:05d}'
         demand.save(update_fields=['demand_no'])
         for line in lines:
-            DemandLine.objects.create(demand=demand, **line)
+            DemandLine.objects.create(demand=demand, referred_owner_id=owner, **line)
         return demand
 
     def update(self, instance, validated_data):
+        validated_data.pop('request_to', None)
         lines = validated_data.pop('lines', None)
+        # A request to NDMA stays one when its items are changed.
+        owners = set(instance.lines.values_list('referred_owner_id', flat=True))
+        owner = StockOwner.NDMA if owners == {StockOwner.NDMA} else StockOwner.PDMA
         demand = super().update(instance, validated_data)
         if lines is not None:
             demand.lines.all().delete()
             for line in lines:
-                DemandLine.objects.create(demand=demand, **line)
+                DemandLine.objects.create(demand=demand, referred_owner_id=owner, **line)
         return demand
+
+
+def request_to_errors(user, owner, for_storage_location):
+    """Errors for raising a demand for `for_storage_location` addressed to `owner` (PDMA or NDMA) by `user`."""
+    if owner != StockOwner.NDMA:
+        return None
+    if user is None or not is_pdma_admin(user):
+        return {'request_to': 'Districts and warehouses demand from PDMA; only the PDMA Admin (DG PDMA) requests '
+                              'stock from NDMA.'}
+    if is_district(for_storage_location):
+        return {'for_storage_location': 'NDMA stock goes only to PDMA warehouses: request it for a warehouse.'}
+    return None
 
 
 class AllocationInputSerializer(serializers.Serializer):
@@ -308,6 +363,11 @@ class IssueSerializer(serializers.Serializer):
     from_sto_shed = serializers.CharField(required=False, allow_null=True)
     to_sto_shed = serializers.CharField(required=False, allow_null=True)
     remarks = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+    vehicle_no = serializers.CharField(required=False, allow_blank=True, allow_null=True, max_length=50)
+    driver_name = serializers.CharField(required=False, allow_blank=True, allow_null=True,
+                                        help_text='Driver or focal person travelling with the goods.')
+    driver_contact = serializers.CharField(required=False, allow_blank=True, allow_null=True, max_length=50)
+    dispatched_at = serializers.DateTimeField(required=False, help_text='Default: now.')
 
 
 # --- Views ----------------------------------------------------------------------
@@ -360,11 +420,14 @@ def awaiting_decision(lines, user):
 
 def refer_target(request, demand):
     """
-    (storage location or None, owner id) to refer lines to, from {"referred_to": id, "owner": 1|2}.
-    Lines referred to NDMA (owner 2) need no storage location: NDMA gives from its stock in any of them.
+    {referred_to, referred_owner, for_procurement} to refer lines to, from {"referred_to": id, "owner": 1|2} or
+    {"procurement": true}. Lines referred to NDMA (owner 2) need no storage location: NDMA gives from its stock in any
+    of them. Lines referred to new procurement stay with the PDMA Admin, who approves them once the stock is received.
     """
     if not is_pdma_admin(request.user):
         raise PermissionDenied('Only the PDMA Admin refers demands.')
+    if str(request.data.get('procurement', '')).lower() in ('true', '1'):
+        return {'referred_to': None, 'referred_owner_id': StockOwner.PDMA, 'for_procurement': True}
     owner = id_param_from(request.data, 'owner') or StockOwner.PDMA
     if owner not in (StockOwner.PDMA, StockOwner.NDMA):
         raise serializers.ValidationError({'owner': 'Use 1 (PDMA) or 2 (NDMA).'})
@@ -382,7 +445,7 @@ def refer_target(request, demand):
         if is_district(demand.for_storage_location):
             raise serializers.ValidationError({'referred_to': 'Stock does not move from one district to another; '
                                                               'ask the district for a return to a warehouse.'})
-    return location, owner
+    return {'referred_to': location, 'referred_owner_id': owner, 'for_procurement': False}
 
 
 LINE_PREFETCH = ('lines__allocations__transactions', 'lines__item__unit', 'lines__sub_cat', 'lines__spec',
@@ -396,7 +459,8 @@ class DemandViewSet(LogSubmitMixin, viewsets.ModelViewSet):
     Filters: ?for_storage_location, ?referred_to, ?status (pending, in_process, approved, partly_issued, completed,
     rejected), ?awaiting_my_decision=true (demands with lines the user can approve or reject now).
     POST /api/demands/<id>/refer/ {"referred_to": id, "owner": 1|2, "lines": [ids]} refers lines (all pending ones
-    by default) to a storage location (PDMA stock) or to NDMA (owner 2; storage location optional). PDMA Admin only.
+    by default) to a storage location (PDMA stock) or to NDMA (owner 2; storage location optional); with
+    {"procurement": true} to new procurement. PDMA Admin only.
     """
     queryset = Demand.objects.select_related('for_storage_location__location').prefetch_related(*LINE_PREFETCH) \
         .order_by('-demand_date', '-demand_id')
@@ -449,11 +513,11 @@ class DemandViewSet(LogSubmitMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=['post'])
     def refer(self, request, pk=None):
         demand = self.get_object()
-        location, owner = refer_target(request, demand)
+        target = refer_target(request, demand)
         lines = demand.lines.filter(status=DemandLine.PENDING)
         if request.data.get('lines'):
             lines = lines.filter(pk__in=request.data['lines'])
-        count = lines.update(referred_to=location, referred_owner_id=owner)
+        count = lines.update(**target)
         demand = self.get_queryset().get(pk=demand.pk)
         return Response({'referred_lines': count, 'demand': self.get_serializer(demand).data})
 
@@ -470,12 +534,17 @@ class DemandLineViewSet(LogSubmitMixin, viewsets.ReadOnlyModelViewSet):
     Demand lines, with the actions on them:
     GET  /api/demand-lines/?awaiting_my_decision=true  lines the user can approve or reject now
     GET  /api/demand-lines/<id>/availability/  stock per storage location to approve from
-    POST /api/demand-lines/<id>/refer/    {"referred_to": id, "owner": 1|2}  (PDMA Admin; owner 2 = to NDMA)
+    POST /api/demand-lines/<id>/refer/    {"referred_to": id, "owner": 1|2} or {"procurement": true}
+                                          (PDMA Admin; owner 2 = to NDMA)
     POST /api/demand-lines/<id>/approve/  {"allocations": [{"from_storage_location": id, "owner": 1|2, "quantity": n}],
                                            "decision_remarks": "..."}  (less than requested = rationalized)
     POST /api/demand-lines/<id>/reject/   {"decision_remarks": "..."}
     POST /api/demand-lines/<id>/issue/    {"allocation": id, "quantity": n, "txn_date": "YYYY-MM-DD",
-                                           "from_sto_shed": .., "to_sto_shed": .., "remarks": ".."}
+                                           "from_sto_shed": .., "to_sto_shed": .., "remarks": "..",
+                                           "vehicle_no": "..", "driver_name": "..", "driver_contact": "..",
+                                           "dispatched_at": "..."}
+         The issue is dispatched in transit; the demanding storage location receives it with
+         POST /api/transactions/<id>/receive/, and only then does it count in its stock.
     NDMA alone decides the lines referred to NDMA, from NDMA stock in any storage location. The PDMA Admin decides
     every other line from PDMA stock. The giving storage location (or a master / all areas user) issues approved
     quantities.
@@ -519,11 +588,12 @@ class DemandLineViewSet(LogSubmitMixin, viewsets.ReadOnlyModelViewSet):
     @action(detail=True, methods=['post'])
     def refer(self, request, pk=None):
         line = self.get_object()
-        location, owner = refer_target(request, line.demand)
+        target = refer_target(request, line.demand)
         if line.status != DemandLine.PENDING:
             raise serializers.ValidationError('Only pending lines can be referred.')
-        line.referred_to, line.referred_owner_id = location, owner
-        line.save(update_fields=['referred_to', 'referred_owner'])
+        for field, value in target.items():
+            setattr(line, field, value)
+        line.save(update_fields=['referred_to', 'referred_owner', 'for_procurement'])
         return self._line_response(line)
 
     @action(detail=True, methods=['post'])
@@ -650,10 +720,17 @@ class DemandLineViewSet(LogSubmitMixin, viewsets.ReadOnlyModelViewSet):
             'to_sto_shed': data.validated_data.get('to_sto_shed'),
             'txn_no': line.demand.demand_no,
             'remarks': data.validated_data.get('remarks') or f'Issued against demand {line.demand.demand_no}',
+            'vehicle_no': data.validated_data.get('vehicle_no') or None,
+            'driver_name': data.validated_data.get('driver_name') or None,
+            'driver_contact': data.validated_data.get('driver_contact') or None,
         }, context={'request': request, 'demand_issue': True})
         transfer.is_valid(raise_exception=True)
+        now = timezone.now()
         with transaction.atomic():
-            txn = transfer.save(demand_allocation=allocation, created_by=user.id, created_at=timezone.now())
+            # In transit: it reaches the demanding storage location's stock when that location records the receipt.
+            txn = transfer.save(demand_allocation=allocation, created_by=user.id, created_at=now,
+                                dispatched_at=data.validated_data.get('dispatched_at') or now,
+                                receipt_status=InventoryTransaction.IN_TRANSIT)
         return Response({
             'transaction': InventoryTransactionSerializer(
                 InventoryTransaction.objects.get(pk=txn.pk), context={'request': request}).data,

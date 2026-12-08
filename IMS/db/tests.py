@@ -4,20 +4,31 @@ from types import SimpleNamespace
 from django.contrib.auth.models import User
 from django.core.exceptions import ValidationError
 from django.test import SimpleTestCase
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.exceptions import ValidationError as APIValidationError
 
 from .dashboard import dashboard_filters, filtered_records
+from .api_views import can_receive
+from .demands import refer_target, request_to_errors, status_from
 from .models import (
     DemandLine,
     InventoryTransaction,
     Locations,
     StockBalance,
+    StockOwner,
     StorageLocation,
     StorageType,
     TransactionType,
     UserProfile,
 )
-from .permissions import IsMasterOrCreateOnly, IsMasterOrReadOnly, can_decide_demand_line, limit_to_location
+from .permissions import (
+    IsMasterOrCreateOnly,
+    IsMasterOrReadOnly,
+    can_decide_demand_line,
+    demands_go_to,
+    limit_to_location,
+    user_kind,
+)
 from .serializers import (
     InventoryTransactionSerializer,
     add_months,
@@ -130,6 +141,72 @@ class DemandApprovalRoleTests(SimpleTestCase):
     def test_me_reports_who_can_approve_demands(self):
         self.assertFalse(user_info(location_user())['can_approve_demands'])
         self.assertTrue(user_info(self.user(UserProfile.ROLE_NDMA))['can_approve_demands'])
+
+    def test_me_reports_what_the_user_is_and_whom_they_demand_from(self):
+        district = User(id=8, username='okara')
+        UserProfile(user=district, role=UserProfile.ROLE_LOCATION,
+                    storage_location=StorageLocation(st_loc_id=28, type_id=StorageType.DISTRICT,
+                                                     location=Locations(location_id=28)))
+        warehouse = User(id=9, username='lahore_wh')
+        UserProfile(user=warehouse, role=UserProfile.ROLE_LOCATION,
+                    storage_location=StorageLocation(st_loc_id=1, type_id=StorageType.WAREHOUSE,
+                                                     location=Locations(location_id=1)))
+        superuser = SimpleNamespace(username='pdma_admin', is_superuser=True, profile=None)  # like pdma_admin
+        cases = [
+            (district, 'district', 'PDMA'),
+            (warehouse, 'warehouse', 'PDMA'),
+            (self.user(UserProfile.ROLE_MASTER), 'pdma_admin', 'NDMA'),
+            (self.user(UserProfile.ROLE_NDMA), 'ndma', None),
+            (self.user(UserProfile.ROLE_INSPECTION), 'inspection', None),
+            (self.user(UserProfile.ROLE_ALL_AREAS), 'all_areas', 'PDMA'),
+        ]
+        for user, kind, goes_to in cases:
+            with self.subTest(kind=kind, user=user.username):
+                info = user_info(user)
+                self.assertEqual(info['user_kind'], kind)
+                self.assertEqual(info['demands_go_to'], goes_to)
+        self.assertEqual(user_info(district)['storage_type_id'], StorageType.DISTRICT)
+        self.assertEqual(user_kind(superuser), 'pdma_admin')
+        self.assertEqual(demands_go_to(superuser), StockOwner.NDMA)
+
+    def test_only_the_pdma_admin_requests_from_ndma_and_only_for_a_warehouse(self):
+        warehouse = StorageLocation(st_loc_id=1, type_id=StorageType.WAREHOUSE)
+        district = StorageLocation(st_loc_id=28, type_id=StorageType.DISTRICT)
+        master = self.user(UserProfile.ROLE_MASTER)
+        district_user = self.user(UserProfile.ROLE_LOCATION, 28)
+        self.assertIsNone(request_to_errors(master, StockOwner.NDMA, warehouse))
+        self.assertIn('for_storage_location', request_to_errors(master, StockOwner.NDMA, district))
+        self.assertIn('request_to', request_to_errors(district_user, StockOwner.NDMA, district))
+        self.assertIsNone(request_to_errors(district_user, StockOwner.PDMA, district))
+        self.assertIsNone(request_to_errors(district_user, None, district))
+
+    def test_dg_refers_to_a_warehouse_ndma_or_new_procurement(self):
+        demand = SimpleNamespace(for_storage_location_id=28, for_storage_location=StorageLocation(
+            st_loc_id=28, type_id=StorageType.DISTRICT))
+        dg = SimpleNamespace(data={'procurement': True}, user=self.user(UserProfile.ROLE_MASTER))
+        self.assertEqual(refer_target(dg, demand),
+                         {'referred_to': None, 'referred_owner_id': StockOwner.PDMA, 'for_procurement': True})
+        dg.data = {'owner': 2}
+        self.assertEqual(refer_target(dg, demand),
+                         {'referred_to': None, 'referred_owner_id': StockOwner.NDMA, 'for_procurement': False})
+        for role in (UserProfile.ROLE_LOCATION, UserProfile.ROLE_NDMA):
+            with self.subTest(role=role), self.assertRaises(PermissionDenied):
+                refer_target(SimpleNamespace(data={'procurement': True}, user=self.user(role, 28)), demand)
+
+    def test_demand_is_in_transit_until_everything_issued_is_received(self):
+        approved = [DemandLine.APPROVED]
+        self.assertEqual(status_from(approved, 10, 0), 'approved')
+        self.assertEqual(status_from(approved, 10, 4), 'partly_issued')
+        self.assertEqual(status_from(approved, 10, 10, 3), 'in_transit')
+        self.assertEqual(status_from(approved, 10, 10, 0), 'completed')
+
+    def test_only_the_receiving_storage_location_records_the_receipt(self):
+        txn = InventoryTransaction(to_storage_location_id=28)
+        self.assertTrue(can_receive(self.user(UserProfile.ROLE_LOCATION, 28), txn))
+        self.assertFalse(can_receive(self.user(UserProfile.ROLE_LOCATION, 1), txn))
+        self.assertTrue(can_receive(self.user(UserProfile.ROLE_MASTER), txn))
+        self.assertFalse(can_receive(self.user(UserProfile.ROLE_NDMA), txn))
+        self.assertFalse(can_receive(self.user(UserProfile.ROLE_INSPECTION), txn))
 
     def test_ndma_needs_no_storage_location(self):
         UserProfile(role=UserProfile.ROLE_NDMA).clean()

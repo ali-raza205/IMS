@@ -45,6 +45,7 @@ from .permissions import (
     is_master,
     is_ndma,
     limit_to_location,
+    role_scope,
     sees_all_locations,
     user_location_id,
 )
@@ -60,6 +61,7 @@ from .serializers import (
     DispatchPurposeSerializer,
     LoginSerializer,
     PartySerializer,
+    ReceiveSerializer,
     ShedSerializer,
     StockBalanceSerializer,
     StockOwnerSerializer,
@@ -370,6 +372,26 @@ def can_approve(user, txn):
     return is_master(user)
 
 
+def can_receive(user, txn):
+    """The receiving storage location's users (and master and all areas users) record what arrived."""
+    if sees_all_locations(user):
+        return True
+    if role_scope(user, InventoryTransaction)[0]:
+        return False  # NDMA and the inspection team do not receive
+    return txn.to_storage_location_id is not None and txn.to_storage_location_id == user_location_id(user)
+
+
+def awaiting_receipt(transactions, user):
+    """Stock in transit that this user's storage location is to receive (all of it for master and all areas users)."""
+    transactions = transactions.filter(receipt_status=InventoryTransaction.IN_TRANSIT,
+                                       approval_status=InventoryTransaction.APPROVED)
+    if sees_all_locations(user):
+        return transactions
+    if role_scope(user, InventoryTransaction)[0] or user_location_id(user) is None:
+        return transactions.none()
+    return transactions.filter(to_storage_location=user_location_id(user))
+
+
 def awaiting_approval(transactions, user):
     """Pending movements this user can approve."""
     transactions = transactions.filter(approval_status=InventoryTransaction.PENDING)
@@ -387,7 +409,9 @@ class InventoryTransactionViewSet(LogSubmitMixin, LocationScopedMixin, viewsets.
     lines sent from their storage location, or received there from outside (donation, procurement, NDMA...).
     Filters: ?txn_type, ?direction (in/out/transfer/status), ?party, ?owner, ?item, ?sub_category, ?spec, ?status,
     ?storage_location, ?date_from and ?date_to (YYYY-MM-DD), ?approval_status (pending/approved/rejected),
-    ?awaiting_my_approval=true (what the DG PDMA or the inspection team can approve now).
+    ?awaiting_my_approval=true (what the DG PDMA or the inspection team can approve now), ?demand_issue=true
+    (dispatches against demands), ?receipt_status (in_transit/received), ?awaiting_my_receipt=true (in transit to the
+    user's storage location). POST /api/transactions/<id>/receive/ records what arrived (see receive).
     POST /api/transactions/<id>/approve/ and /reject/ {"approval_remarks": "..."}: the DG PDMA (master users) for
     warehouse movements, returns, district to district dispatches and NDMA stock sent to PDMA (approve with
     "to_storage_location": the receiving warehouse, and optionally "to_sto_shed"); the inspection team for status
@@ -397,6 +421,7 @@ class InventoryTransactionViewSet(LogSubmitMixin, LocationScopedMixin, viewsets.
         'txn_type', 'item__item_category', 'item__unit', 'sub_cat', 'spec', 'status', 'condition', 'party', 'owner',
         'from_owner',
         'from_storage_location', 'from_sto_shed__shed', 'to_storage_location', 'to_sto_shed__shed',
+        'demand_allocation__line__demand',
     ).order_by('-txn_date', '-txn_id')
     serializer_class = InventoryTransactionSerializer
     created_by_field = 'created_by'
@@ -423,6 +448,12 @@ class InventoryTransactionViewSet(LogSubmitMixin, LocationScopedMixin, viewsets.
             queryset = queryset.filter(approval_status=params['approval_status'])
         if params.get('awaiting_my_approval') == 'true':
             queryset = awaiting_approval(queryset, self.request.user)
+        if params.get('receipt_status'):
+            queryset = queryset.filter(receipt_status=params['receipt_status'])
+        if params.get('demand_issue') == 'true':
+            queryset = queryset.filter(demand_allocation__isnull=False)
+        if params.get('awaiting_my_receipt') == 'true':
+            queryset = awaiting_receipt(queryset, self.request.user)
         return queryset
 
     def get_serializer(self, *args, **kwargs):
@@ -448,6 +479,8 @@ class InventoryTransactionViewSet(LogSubmitMixin, LocationScopedMixin, viewsets.
         self._save_with_images(super().perform_update, serializer)
 
     def perform_destroy(self, instance):
+        if instance.receipt_status == InventoryTransaction.RECEIVED:
+            raise PermissionDenied('The destination has received this; it can no longer be removed.')
         demand_issue = instance.demand_allocation_id is not None
         ndma_handover = instance.txn_type_id == TransactionType.DISPATCH and instance.from_owner_id == StockOwner.NDMA
         if instance.approval_status == InventoryTransaction.APPROVED and needed_approval(
@@ -510,6 +543,50 @@ class InventoryTransactionViewSet(LogSubmitMixin, LocationScopedMixin, viewsets.
     def receipt(self, request, pk=None):
         """The receipt image (needs a login, like the transaction itself)."""
         return self._image('receipt')
+
+    @action(detail=True)
+    def receiving_receipt(self, request, pk=None):
+        """The destination's receiving receipt image."""
+        return self._image('receiving_receipt')
+
+    @action(detail=True, methods=['post'])
+    def receive(self, request, pk=None):
+        """
+        POST /api/transactions/<id>/receive/ {"received_quantity": n, "collected_by": "...", "received_at": "...",
+        "receiving_remarks": "...", "receiving_receipt": <image, multipart>}: the demanding storage location records
+        what arrived of stock dispatched to it. Only then does the stock count there; less than dispatched is a transit
+        shortage. Master and all areas users may record it for any storage location.
+        """
+        txn = self.get_object()
+        if not can_receive(request.user, txn):
+            raise PermissionDenied('Only the receiving storage location records the receipt.')
+        if txn.receipt_status != InventoryTransaction.IN_TRANSIT or txn.approval_status != InventoryTransaction.APPROVED:
+            raise serializers.ValidationError('Only stock in transit can be received.')
+        data = ReceiveSerializer(data=request.data)
+        data.is_valid(raise_exception=True)
+        received = data.validated_data.get('received_quantity', txn.quantity)
+        if received > txn.quantity:
+            raise serializers.ValidationError({'received_quantity': f'Only {txn.quantity} was dispatched.'})
+        txn.receipt_status = InventoryTransaction.RECEIVED
+        txn.received_quantity = received
+        txn.received_at = data.validated_data.get('received_at') or timezone.now()
+        txn.received_by = request.user.id
+        txn.collected_by = data.validated_data.get('collected_by')
+        txn.receiving_remarks = data.validated_data.get('receiving_remarks')
+        fields = ['receipt_status', 'received_quantity', 'received_at', 'received_by', 'collected_by',
+                  'receiving_remarks']
+        image = data.validated_data.get('receiving_receipt')
+        try:
+            with transaction.atomic():
+                if image:
+                    txn.receiving_receipt = image
+                    fields.append('receiving_receipt')
+                txn.save(update_fields=fields)
+        except Exception:
+            if image and txn.receiving_receipt:
+                delete_files([txn.receiving_receipt.name])
+            raise
+        return Response(self.get_serializer(self.get_queryset().get(pk=txn.pk)).data)
 
 
 class StockViewSet(LocationScopedMixin, viewsets.ReadOnlyModelViewSet):

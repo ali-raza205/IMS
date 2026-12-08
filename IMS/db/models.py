@@ -19,7 +19,6 @@ class Categories(models.Model):
         managed = False
         db_table = 'categories'
 
-
 class ItemStatus(models.Model):
     """Serviceable (1) or Non Serviceable (2); the item's condition is the next level (ItemCondition)."""
     SERVICEABLE = 1
@@ -195,6 +194,9 @@ class InventoryTransaction(models.Model):
     APPROVED = 'approved'
     REJECTED = 'rejected'
     APPROVAL_CHOICES = [(PENDING, 'Pending'), (APPROVED, 'Approved'), (REJECTED, 'Rejected')]
+    IN_TRANSIT = 'in_transit'
+    RECEIVED = 'received'
+    RECEIPT_CHOICES = [(IN_TRANSIT, 'In transit'), (RECEIVED, 'Received')]
 
     txn_id = models.BigAutoField(primary_key=True)
     txn_no = models.CharField(max_length=50, blank=True, null=True)
@@ -251,6 +253,21 @@ class InventoryTransaction(models.Model):
     demand_allocation = models.ForeignKey(
         'DemandAllocation', models.DO_NOTHING, blank=True, null=True, related_name='transactions'
     )
+    # Dispatch: how stock issued against a demand travels.
+    vehicle_no = models.CharField(max_length=50, blank=True, null=True)
+    driver_name = models.TextField(blank=True, null=True)
+    driver_contact = models.CharField(max_length=50, blank=True, null=True)
+    dispatched_at = models.DateTimeField(blank=True, null=True)
+    # Receiving: stock issued against a demand is in transit until the demanding storage location records the
+    # receipt; only `received_quantity` then counts there. None: no receipt needed, the full quantity counts.
+    receipt_status = models.CharField(max_length=10, choices=RECEIPT_CHOICES, blank=True, null=True)
+    received_quantity = models.DecimalField(max_digits=15, decimal_places=2, blank=True, null=True)
+    received_at = models.DateTimeField(blank=True, null=True)
+    received_by = models.BigIntegerField(blank=True, null=True)
+    collected_by = models.TextField(blank=True, null=True)
+    receiving_remarks = models.TextField(blank=True, null=True)
+    receiving_receipt = models.ImageField(upload_to='transactions/receiving/%Y/%m/', max_length=255, blank=True,
+                                          null=True)
     picture = models.ImageField(upload_to='transactions/pictures/%Y/%m/', max_length=255, blank=True, null=True)
     receipt = models.ImageField(upload_to='transactions/receipts/%Y/%m/', max_length=255, blank=True, null=True)
     created_by = models.BigIntegerField(blank=True, null=True)
@@ -280,8 +297,9 @@ class Demand(models.Model):
 
 class DemandLine(models.Model):
     """
-    One item of a demand. The PDMA Admin refers it to a storage location (`referred_to`) or requests it from NDMA
-    (`referred_owner`); it is approved or rejected by the PDMA Admin (PDMA stock) or by NDMA (NDMA stock);
+    One item of a demand. The PDMA Admin refers it to a storage location (`referred_to`), requests it from NDMA
+    (`referred_owner`) or refers it to new procurement (`for_procurement`); it is approved or rejected by the PDMA
+    Admin (PDMA stock) or by NDMA (NDMA stock);
     an approval is one or more DemandAllocations, possibly less than requested (rationalized).
     """
     PENDING = 'pending'
@@ -303,6 +321,8 @@ class DemandLine(models.Model):
     referred_owner = models.ForeignKey(
         'StockOwner', models.DO_NOTHING, default=1, related_name='referred_demand_lines'
     )
+    # Referred by the DG PDMA to new procurement: stays pending until procured stock is received and approved.
+    for_procurement = models.BooleanField(default=False)
     status = models.CharField(max_length=10, choices=STATUS_CHOICES, default=PENDING)
     decision_remarks = models.TextField(blank=True, null=True)
     decided_by = models.BigIntegerField(blank=True, null=True)

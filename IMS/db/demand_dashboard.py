@@ -15,7 +15,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .dashboard import date_param, id_list, param
-from .demands import awaiting_decision, line_scope, scoped, status_from
+from .demands import DEMAND_STATUSES, awaiting_decision, line_scope, scoped, status_from
 from .models import DemandAllocation, DemandLine, InventoryTransaction
 from .permissions import sees_all_locations
 from .serializers import user_info
@@ -61,6 +61,8 @@ def demand_lines(user, filters):
     return lines.annotate(
         approved=line_total(DemandAllocation.objects.all(), 'line'),
         issued=line_total(InventoryTransaction.objects.all(), 'demand_allocation__line'),
+        in_transit=line_total(InventoryTransaction.objects.filter(receipt_status=InventoryTransaction.IN_TRANSIT),
+                              'demand_allocation__line'),
     )
 
 
@@ -108,7 +110,7 @@ class DemandDashboardView(APIView):
         today = timezone.localdate()
         lines = demand_lines(request.user, filters)
         rows = list(lines.values(
-            'line_id', 'status', 'quantity', 'approved', 'issued', 'referred_to_id',
+            'line_id', 'status', 'quantity', 'approved', 'issued', 'in_transit', 'referred_to_id',
             'item_id', 'item__item_name', 'item__item_category__category_name', 'sub_cat_id', 'sub_cat__sub_cat_name',
             'spec_id', 'spec__spec_name', 'item__unit__unit_name',
             'demand_id', 'demand__demand_no', 'demand__demand_date', 'demand__needed_by', 'demand__purpose',
@@ -126,13 +128,15 @@ class DemandDashboardView(APIView):
                 'storage_location_id': row['demand__for_storage_location_id'],
                 'storage_location_name': row['demand__for_storage_location__details'],
                 'location_name': row['demand__for_storage_location__location__location_name'],
-                'lines': 0, 'statuses': [], 'demanded': ZERO, 'approved': ZERO, 'issued': ZERO,
+                'lines': 0, 'statuses': [], 'demanded': ZERO, 'approved': ZERO, 'issued': ZERO, 'in_transit': ZERO,
             })
             demand['lines'] += 1
             demand['statuses'].append(row['status'])
+            demand['in_transit'] += row['in_transit'] if row['status'] == DemandLine.APPROVED else ZERO
             add(demand, row)
         for demand in demands.values():
-            demand['status'] = status_from(demand.pop('statuses'), demand['approved'], demand['issued'])
+            demand['status'] = status_from(demand.pop('statuses'), demand['approved'], demand['issued'],
+                                           demand['in_transit'])
             demand['overdue'] = bool(demand['needed_by'] and demand['needed_by'] < today
                                      and demand['status'] not in ('completed', 'rejected'))
 
@@ -168,7 +172,7 @@ class DemandDashboardView(APIView):
             group['lines'] += 1
             add(group, row)
 
-        by_status = {status: 0 for status in ('pending', 'in_process', 'approved', 'partly_issued', 'completed', 'rejected')}
+        by_status = {status: 0 for status in DEMAND_STATUSES}
         for demand in demands.values():
             by_status[demand['status']] += 1
 

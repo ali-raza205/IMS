@@ -109,6 +109,49 @@ def sees_all_locations(user):
     return profile is not None and profile.role == UserProfile.ROLE_ALL_AREAS
 
 
+KIND_PDMA_ADMIN = 'pdma_admin'
+KIND_ALL_AREAS = 'all_areas'
+KIND_DISTRICT = 'district'
+KIND_WAREHOUSE = 'warehouse'
+KIND_NDMA = 'ndma'
+KIND_INSPECTION = 'inspection'
+
+
+def user_kind(user):
+    """
+    What the user is, for screens: pdma_admin (DG PDMA: master users and superusers), all_areas, district or warehouse
+    (storage location users, by their storage location's type), ndma or inspection. None for a storage location user
+    without a storage location.
+    """
+    profile = getattr(user, 'profile', None)
+    role = profile.role if profile else None
+    if role == UserProfile.ROLE_NDMA:
+        return KIND_NDMA
+    if is_master(user):
+        return KIND_PDMA_ADMIN
+    if role == UserProfile.ROLE_INSPECTION:
+        return KIND_INSPECTION
+    if role == UserProfile.ROLE_ALL_AREAS:
+        return KIND_ALL_AREAS
+    location = profile.storage_location if profile else None
+    if location is None:
+        return None
+    return KIND_DISTRICT if is_district(location) else KIND_WAREHOUSE
+
+
+def demands_go_to(user):
+    """
+    Whose stock this user's demands ask for: districts and warehouses demand from PDMA (the DG PDMA decides from
+    warehouse stock); the DG PDMA requests from NDMA (NDMA decides from its stock). None for users who raise none.
+    """
+    kind = user_kind(user)
+    if kind in (KIND_DISTRICT, KIND_WAREHOUSE, KIND_ALL_AREAS):
+        return StockOwner.PDMA
+    if kind == KIND_PDMA_ADMIN:
+        return StockOwner.NDMA
+    return None
+
+
 def can_decide_demand_line(user, line):
     """
     Who accepts, rejects or rationalizes a demand line: NDMA alone when it is referred to NDMA (NDMA stock); the

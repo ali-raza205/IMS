@@ -32,8 +32,45 @@ and pass ids on to the next request, so a whole collection runs top to bottom.
 | `user_ndma` | NDMA (`ndma`) | Only NDMA-owned stock and the demand lines requested from NDMA, which only NDMA decides |
 | `user_inspection` | Inspection team (`inspection`) | Approves status changes |
 
-`GET /api/auth/me/` gives `role`, `storage_location_id`, `storage_location_name` and `can_approve_demands`; use
-them to choose which parts of each screen to show.
+`GET /api/auth/me/` (and `user` in the login response) gives `role`, `storage_location_id`, `storage_location_name`,
+`storage_type_id` (1 District, 2 Warehouse), `can_approve_demands`, and:
+
+- `user_kind`: `district`, `warehouse`, `pdma_admin`, `all_areas`, `ndma` or `inspection`. Choose screens by this,
+  not by `role`: `role` is `location` for both districts and warehouses.
+- `demands_go_to`: whose stock this login's demands ask for. `PDMA` for districts and warehouses (the DG PDMA
+  approves them from warehouse stock); `NDMA` for the DG PDMA (NDMA approves from its stock); `null` for NDMA and
+  inspection, who raise none.
+
+Demand screens, by `user_kind`:
+
+| `user_kind` | Raises | Approves |
+|---|---|---|
+| `district`, `warehouse` | "Demand to PDMA": `POST /api/demands/` (own storage location) | Nothing (a district decides return requests asked from it) |
+| `pdma_admin` | "Request to NDMA": `POST /api/demands/` with `"request_to": 2` and a PDMA warehouse as `for_storage_location` | District and warehouse demands: `GET /api/demand-lines/?awaiting_my_decision=true` |
+| `ndma` | Nothing | PDMA's requests: `GET /api/demand-lines/?awaiting_my_decision=true` |
+
+The DG PDMA decides each line of a district or warehouse demand in one of these ways:
+
+- Approve it from warehouse stock: `POST /api/demand-lines/<id>/approve/`. The giving warehouse then issues it.
+- Refer it to NDMA: `POST /api/demand-lines/<id>/refer/` with `{"owner": 2}`. NDMA then decides it.
+- Refer it to new procurement: `POST /api/demand-lines/<id>/refer/` with `{"procurement": true}`. The line stays
+  pending with `for_procurement: true`, and the DG approves it once the procured stock is received in a warehouse.
+- Reject it: `POST /api/demand-lines/<id>/reject/`.
+
+Dispatch and receiving:
+
+- The giving storage location dispatches approved stock with `POST /api/demand-lines/<id>/issue/`. Send
+  `allocation`, `quantity`, `vehicle_no`, `driver_name`, `driver_contact` and optionally `dispatched_at`. A dispatch
+  receipt photo can be added afterwards with `PATCH /api/transactions/<txn_id>/` (multipart, `receipt`).
+- The movement has `receipt_status: "in_transit"`. The stock has left the sender but is not in the destination's
+  stock yet.
+- The destination lists what is on its way with `GET /api/transactions/?awaiting_my_receipt=true`.
+- It records the receipt with `POST /api/transactions/<id>/receive/` (multipart). Send `received_quantity` (default:
+  all), `collected_by`, `received_at`, `receiving_remarks` and `receiving_receipt` (photo). Only
+  `received_quantity` enters its stock; less than dispatched is a transit shortage. A received movement can no
+  longer be changed or deleted.
+- All dispatches against demands: `GET /api/transactions/?demand_issue=true`. A demand's status is `in_transit`
+  while everything has been dispatched but not all of it received.
 
 ## Things every screen needs
 

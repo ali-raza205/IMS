@@ -5,7 +5,8 @@ from pathlib import PurePath
 
 from django.core.files.base import ContentFile
 from django.db import transaction
-from django.db.models import Q, Sum
+from django.db import models
+from django.db.models import Case, F, Q, Sum, Value, When
 from django.http import QueryDict
 from PIL import Image, ImageOps
 from rest_framework import serializers
@@ -34,10 +35,12 @@ from .models import (
 )
 from .permissions import (
     LocationScopedFieldsMixin,
+    demands_go_to,
     is_district,
     is_master,
     is_ndma,
     sees_all_locations,
+    user_kind,
     user_location_id,
 )
 
@@ -72,8 +75,16 @@ def user_info(user):
         'storage_location_name': storage_location.details if storage_location else None,
         'location_id': location.location_id if location else None,
         'location_name': location.location_name if location else None,
+        'storage_type_id': storage_location.type_id if storage_location else None,
+        # What the user is, for choosing screens: pdma_admin, all_areas, district, warehouse, ndma or inspection.
+        'user_kind': user_kind(user),
         'can_approve_demands': is_master(user) or is_ndma(user),
+        # Whose stock the user's demands ask for: 'PDMA' (districts, warehouses), 'NDMA' (DG PDMA) or None.
+        'demands_go_to': OWNER_NAMES.get(demands_go_to(user)),
     }
+
+
+OWNER_NAMES = {StockOwner.PDMA: 'PDMA', StockOwner.NDMA: 'NDMA'}
 
 
 class LoginSerializer(TokenObtainPairSerializer):
@@ -435,10 +446,20 @@ def on_hand(location_id, shed_id, item_id, sub_cat_id, spec_id, status_id, owner
         received &= Q(to_sto_shed_id=shed_id)
         sent &= Q(from_sto_shed_id=shed_id)
 
-    def total(q):
-        return rows.filter(q).aggregate(total=Sum('quantity'))['total'] or 0
+    def total(q, quantity='quantity'):
+        return rows.filter(q).aggregate(total=Sum(quantity))['total'] or 0
 
-    return total(received) - total(sent)
+    return total(received, RECEIVED_QUANTITY) - total(sent)
+
+
+# What a movement adds at its destination: nothing while in transit, what arrived once received, else everything
+# (the stock_balance view counts the same way).
+RECEIVED_QUANTITY = Case(
+    When(receipt_status=InventoryTransaction.IN_TRANSIT, then=Value(0)),
+    When(receipt_status=InventoryTransaction.RECEIVED, then=F('received_quantity')),
+    default=F('quantity'),
+    output_field=models.DecimalField(max_digits=15, decimal_places=2),
+)
 
 
 def check_stock(keys):
@@ -661,7 +682,10 @@ class InventoryTransactionSerializer(LocationScopedFieldsMixin, serializers.Mode
         model = InventoryTransaction
         fields = "__all__"
         read_only_fields = ['created_by', 'created_at', 'demand_allocation',
-                            'approval_status', 'approved_by', 'approved_at', 'approval_remarks']
+                            'approval_status', 'approved_by', 'approved_at', 'approval_remarks',
+                            # Set by issuing against a demand and by POST /api/transactions/<id>/receive/.
+                            'receipt_status', 'received_quantity', 'received_at', 'received_by', 'collected_by',
+                            'receiving_remarks', 'receiving_receipt']
         list_serializer_class = InventoryTransactionListSerializer
         # Chosen on every new line (Serviceable, Non Serviceable...); there is no default.
         extra_kwargs = {
@@ -684,7 +708,7 @@ class InventoryTransactionSerializer(LocationScopedFieldsMixin, serializers.Mode
     def to_representation(self, instance):
         data = super().to_representation(instance)
         request = self.context.get('request')
-        for field in IMAGE_FIELDS:
+        for field in IMAGE_FIELDS + ('receiving_receipt',):
             if getattr(instance, field):
                 url = f'/api/transactions/{instance.pk}/{field}/'
                 data[field] = request.build_absolute_uri(url) if request is not None else url
@@ -730,6 +754,8 @@ class InventoryTransactionSerializer(LocationScopedFieldsMixin, serializers.Mode
         def value(name):
             return attrs[name] if name in attrs else getattr(instance, name, None)
 
+        if instance is not None and instance.receipt_status == InventoryTransaction.RECEIVED:
+            raise serializers.ValidationError('The destination has received this; it can no longer be changed.')
         errors = {}
         txn_type = value('txn_type')
         used = sides_used(txn_type.direction)
@@ -889,3 +915,19 @@ class InventoryTransactionSerializer(LocationScopedFieldsMixin, serializers.Mode
         return txn
 
 
+
+
+class ReceiveSerializer(serializers.Serializer):
+    """The demanding storage location records what arrived of stock dispatched to it (in transit)."""
+    received_quantity = serializers.DecimalField(
+        max_digits=15, decimal_places=2, min_value=0, required=False,
+        help_text='What arrived; default everything dispatched. Less is a transit shortage.')
+    collected_by = serializers.CharField(required=False, allow_blank=True, allow_null=True,
+                                         help_text='Who received the goods at the destination.')
+    received_at = serializers.DateTimeField(required=False, help_text='Default: now.')
+    receiving_remarks = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+    receiving_receipt = serializers.ImageField(required=False, allow_null=True,
+                                               help_text='Photo of the signed receiving receipt (multipart).')
+
+    def validate_receiving_receipt(self, value):
+        return shrink_image(value) if value else value
